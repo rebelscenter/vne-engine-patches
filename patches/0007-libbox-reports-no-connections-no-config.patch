@@ -1,0 +1,268 @@
+diff --git a/experimental/libbox/command_server.go b/experimental/libbox/command_server.go
+index e88385847..cf0fdd58c 100644
+--- a/experimental/libbox/command_server.go
++++ b/experimental/libbox/command_server.go
+@@ -200,9 +200,6 @@ type OverrideOptions struct {
+ 
+ func (s *CommandServer) StartOrReloadService(configContent string, options *OverrideOptions) error {
+ 	saveConfigSnapshot(configContent)
+-	if s.powerManager.Recorder() != nil {
+-		copyConfigSnapshot(filepath.Join(sWorkingPath, powerreport.DraftDirectoryName))
+-	}
+ 	err := s.StartedService.StartOrReloadService(s.ctx, configContent, &daemon.OverrideOptions{
+ 		AutoRedirect:   options.AutoRedirect,
+ 		IncludePackage: iteratorToArray(options.IncludePackage),
+diff --git a/experimental/libbox/log.go b/experimental/libbox/log.go
+index 992cf8f5b..ff66f0758 100644
+--- a/experimental/libbox/log.go
++++ b/experimental/libbox/log.go
+@@ -54,17 +54,16 @@ func archiveCrashReport(path string, crashReportsDir string) {
+ 	}
+ 	writeReportMetadata(destPath, metadata)
+ 	os.Remove(path)
+-	copyConfigSnapshot(destPath)
+ }
+ 
+ func configSnapshotPath() string {
+ 	return filepath.Join(sBasePath, "configuration.json")
+ }
+ 
+-func saveConfigSnapshot(configContent string) {
+-	snapshotPath := configSnapshotPath()
+-	os.WriteFile(snapshotPath, []byte(configContent), 0o666)
+-	chownReport(snapshotPath)
++// VNE: no world-readable copy of the config (UUIDs, REALITY keys) under the base path;
++// each start also removes the one an older engine left there.
++func saveConfigSnapshot(string) {
++	os.Remove(configSnapshotPath())
+ }
+ 
+ func redirectStderr(path string) error {
+diff --git a/experimental/libbox/oom_report.go b/experimental/libbox/oom_report.go
+index d7bfcf581..c4ac9e02b 100644
+--- a/experimental/libbox/oom_report.go
++++ b/experimental/libbox/oom_report.go
+@@ -59,9 +59,7 @@ func OOMRecorderOptions(startedService *daemon.StartedService) oomkiller.Recorde
+ 			return metadata
+ 		},
+ 		OwnerCallback: chownReport,
+-		LogCallback: func() []byte {
+-			return formatLogEntries(startedService.SavedLog())
+-		},
++		// VNE: no go.log, config copy (keys) or connections.json (hosts, times) on disk.
+ 		SnapshotCallback: func(directory string, prefix string) {
+ 			for _, name := range oomReportProfiles {
+ 				writeOOMProfile(filepath.Join(directory, prefix+"."+name+".pb"), name)
+@@ -71,11 +69,6 @@ func OOMRecorderOptions(startedService *daemon.StartedService) oomkiller.Recorde
+ 			if err == nil {
+ 				chownReport(runtimeInfoPath)
+ 			}
+-			copyConfigSnapshot(directory)
+-			content := oomConnectionsContent(startedService)
+-			if content != nil {
+-				writeReportFile(directory, prefix+".connections.json", content)
+-			}
+ 		},
+ 	}
+ }
+diff --git a/experimental/libbox/report.go b/experimental/libbox/report.go
+index ff5e0f4f4..978b637e4 100644
+--- a/experimental/libbox/report.go
++++ b/experimental/libbox/report.go
+@@ -3,7 +3,6 @@
+ package libbox
+ 
+ import (
+-	"bytes"
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
+@@ -60,18 +59,6 @@ func writeReportMetadata(destPath string, metadata any) {
+ 	writeReportFile(destPath, "metadata.json", data)
+ }
+ 
+-func copyConfigSnapshot(destPath string) {
+-	snapshotPath := configSnapshotPath()
+-	content, err := os.ReadFile(snapshotPath)
+-	if err != nil {
+-		return
+-	}
+-	if len(bytes.TrimSpace(content)) == 0 {
+-		return
+-	}
+-	writeReportFile(destPath, "configuration.json", content)
+-}
+-
+ func platformSnapshotPath() string {
+ 	return filepath.Join(sWorkingPath, "PlatformMetadata-"+sCrashReportSource+".json")
+ }
+diff --git a/experimental/libbox/vne_report_privacy_test.go b/experimental/libbox/vne_report_privacy_test.go
+new file mode 100644
+index 000000000..098ba5407
+--- /dev/null
++++ b/experimental/libbox/vne_report_privacy_test.go
+@@ -0,0 +1,82 @@
++//go:build darwin || linux || windows
++
++package libbox
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/sagernet/sing-box/daemon"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/service/oomkiller"
++
++	"github.com/stretchr/testify/require"
++)
++
++const vneReportConfig = `{"log":{"disabled":true},"experimental":{"clash_api":{}}}`
++
++func vneReportPaths(t *testing.T) {
++	basePath, workingPath, userID, groupID := sBasePath, sWorkingPath, sUserID, sGroupID
++	t.Cleanup(func() { sBasePath, sWorkingPath, sUserID, sGroupID = basePath, workingPath, userID, groupID })
++	sBasePath, sWorkingPath, sUserID, sGroupID = t.TempDir(), t.TempDir(), os.Getuid(), os.Getgid()
++	// A snapshot left behind by an engine that still wrote one.
++	require.NoError(t, os.WriteFile(configSnapshotPath(), []byte(vneReportConfig), 0o600))
++}
++
++func TestVNEReportStartRemovesConfigSnapshot(t *testing.T) {
++	vneReportPaths(t)
++	saveConfigSnapshot(vneReportConfig)
++	require.NoFileExists(t, configSnapshotPath())
++}
++
++func vneReportFiles(t *testing.T, root string) []string {
++	var names []string
++	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
++		if err == nil && !entry.IsDir() {
++			names = append(names, entry.Name())
++		}
++		return err
++	})
++	require.NoError(t, err)
++	return names
++}
++
++// VNE: an OOM report keeps the memory profiles and drops what names the user:
++// the connection list and engine log (hosts, times) and the config (keys).
++func TestVNEReportOOMLeavesNoConnectionsOrConfig(t *testing.T) {
++	vneReportPaths(t)
++	startedService := daemon.NewStartedService(daemon.ServiceOptions{Context: baseContext(nil), LogMaxLines: 10})
++	require.NoError(t, startedService.StartOrReloadService(context.Background(), vneReportConfig, nil))
++	t.Cleanup(func() { _ = startedService.CloseService() })
++	require.NotNil(t, startedService.Instance().TrafficManager(), "the test must run with a traffic manager")
++	startedService.WriteMessage(log.LevelError, "dial tcp 203.0.113.7:443: connection refused")
++	require.NotEmpty(t, startedService.SavedLog(), "the test must run with a saved log")
++
++	recorder := oomkiller.NewRecorder(OOMRecorderOptions(startedService))
++	recorder.Start()
++	t.Cleanup(func() { _ = recorder.Close() })
++	require.NoError(t, recorder.WriteReport())
++
++	names := vneReportFiles(t, sWorkingPath)
++	require.Contains(t, names, "metadata.json")
++	require.Contains(t, names, "snapshot-1-manual.heap.pb")
++	for _, name := range names {
++		require.NotContains(t, name, "connections.json")
++		require.NotContains(t, name, "configuration.json")
++		require.NotContains(t, name, "go.log")
++	}
++}
++
++func TestVNEReportCrashLeavesNoConfig(t *testing.T) {
++	vneReportPaths(t)
++	crashLog := filepath.Join(sWorkingPath, "CrashReport-test.log")
++	require.NoError(t, os.WriteFile(crashLog, []byte("panic: test"), 0o600))
++
++	archiveCrashReport(crashLog, filepath.Join(sWorkingPath, "crash_reports"))
++
++	names := vneReportFiles(t, sWorkingPath)
++	require.Contains(t, names, "go.log")
++	require.NotContains(t, names, "configuration.json")
++}
+diff --git a/service/oomkiller/recorder.go b/service/oomkiller/recorder.go
+index a8cdcc2ab..b401c0c5c 100644
+--- a/service/oomkiller/recorder.go
++++ b/service/oomkiller/recorder.go
+@@ -5,7 +5,6 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
+-	runtimeDebug "runtime/debug"
+ 	"runtime/metrics"
+ 	"strconv"
+ 	"sync"
+@@ -425,10 +424,8 @@ func (r *Recorder) snapshot(reason string, sample memorySample, heapDump bool, f
+ 	if r.snapshotCallback != nil {
+ 		r.snapshotCallback(r.draftPath, prefix)
+ 	}
++	// VNE: no heap.dump on disk; the heap holds the config's keys and every host.
+ 	var heapDumped bool
+-	if heapDump {
+-		heapDumped = r.writeHeapDump()
+-	}
+ 	var memStats runtime.MemStats
+ 	runtime.ReadMemStats(&memStats)
+ 	stats := &runtimeStats{
+@@ -467,28 +464,6 @@ func (r *Recorder) snapshot(reason string, sample memorySample, heapDump bool, f
+ 	return nil
+ }
+ 
+-func (r *Recorder) writeHeapDump() bool {
+-	dumpPath := filepath.Join(r.draftPath, heapDumpFileName)
+-	tempPath := dumpPath + ".tmp"
+-	file, err := os.Create(tempPath)
+-	if err != nil {
+-		r.logger.Error(E.Cause(err, "OOM report: create heap dump"))
+-		return false
+-	}
+-	runtimeDebug.WriteHeapDump(file.Fd())
+-	err = file.Close()
+-	if err == nil {
+-		err = os.Rename(tempPath, dumpPath)
+-	}
+-	if err != nil {
+-		os.Remove(tempPath)
+-		r.logger.Error(E.Cause(err, "OOM report: write heap dump"))
+-		return false
+-	}
+-	r.chown(dumpPath)
+-	return true
+-}
+-
+ func (r *Recorder) observeLocked(sample memorySample) {
+ 	if sample.usage > r.status.PeakMemory {
+ 		r.status.PeakMemory = sample.usage
+diff --git a/service/oomkiller/vne_heap_dump_test.go b/service/oomkiller/vne_heap_dump_test.go
+new file mode 100644
+index 000000000..0cb21c87d
+--- /dev/null
++++ b/service/oomkiller/vne_heap_dump_test.go
+@@ -0,0 +1,23 @@
++package oomkiller
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// VNE: a reset snapshot asks for a heap dump; none may reach the disk (keys, hosts).
++func TestVNEReportResetSnapshotWritesNoHeapDump(t *testing.T) {
++	recorder := NewRecorder(RecorderOptions{BasePath: t.TempDir()})
++	recorder.Start()
++	t.Cleanup(func() { _ = recorder.Close() })
++	if err := recorder.snapshot(SnapshotReasonReset, memorySample{}, true, true); err != nil {
++		t.Fatalf("snapshot: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(recorder.draftPath, eventsFileName)); err != nil {
++		t.Fatalf("the snapshot must be recorded: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(recorder.draftPath, heapDumpFileName)); !os.IsNotExist(err) {
++		t.Fatalf("heap.dump on disk (stat error: %v)", err)
++	}
++}

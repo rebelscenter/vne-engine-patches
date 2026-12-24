@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds libbox as an Android AAR from the patched tree, using upstream's own
-# build_libbox tool (its gomobile/tag set is what v1.14.0 needs).
+# build_libbox tool (its gomobile/tag set is what the pinned tag needs).
 # Output: out/android/libbox.aar (override with OUT=<dir>).
 set -euo pipefail
 
@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="$(tr -d ' \t\r\n' < "$ROOT/upstream.version")"
 OUT="${OUT:-$ROOT/out/android}"
 SRC="$ROOT/out/sing-box"
+export GOTOOLCHAIN="go$(cat "$ROOT/go.version")" GOWORK=off
 
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 export JAVA_HOME="${JAVA_HOME:-$(brew --prefix openjdk@17 2>/dev/null)/libexec/openjdk.jdk/Contents/Home}"

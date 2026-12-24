@@ -1,8 +1,8 @@
 diff --git a/common/tls/reality_client.go b/common/tls/reality_client.go
-index 1523122..81f1bd8 100644
+index c280e49..e202467 100644
 --- a/common/tls/reality_client.go
 +++ b/common/tls/reality_client.go
-@@ -139,9 +139,12 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
+@@ -145,9 +145,12 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
  	uConfig.InsecureSkipVerify = true
  	uConfig.SessionTicketsDisabled = true
  	uConfig.VerifyPeerCertificate = verifier.VerifyPeerCertificate
@@ -172,10 +172,10 @@ index 0000000..0785989
 +}
 diff --git a/common/tls/utls_chrome_test.go b/common/tls/utls_chrome_test.go
 new file mode 100644
-index 0000000..8082060
+index 0000000..6749238
 --- /dev/null
 +++ b/common/tls/utls_chrome_test.go
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,160 @@
 +//go:build with_utls
 +
 +package tls
@@ -186,6 +186,7 @@ index 0000000..8082060
 +	"net"
 +	"net/http"
 +	"net/http/httptest"
++	"slices"
 +	"testing"
 +
 +	utls "github.com/metacubex/utls"
@@ -206,7 +207,7 @@ index 0000000..8082060
 +
 +func TestUTLSChromeFingerprintIsChrome155(t *testing.T) {
 +	t.Parallel()
-+	var mldsa, trustAnchors bool
++	var mldsa, trustAnchors, alps bool
 +	var shares []utls.CurveID
 +	for _, extension := range builtExtensions(t, "chrome") {
 +		switch e := extension.(type) {
@@ -214,6 +215,8 @@ index 0000000..8082060
 +			mldsa = len(e.SupportedSignatureAlgorithms) == 12 && e.SupportedSignatureAlgorithms[1] == 0x0904
 +			grease := uint16(e.SupportedSignatureAlgorithms[0])
 +			require.True(t, grease&0x0f0f == 0x0a0a && grease>>8 == grease&0xff, "%04x is not GREASE", grease)
++		case *utls.ApplicationSettingsExtensionNew:
++			alps = slices.Equal(e.SupportedProtocols, []string{"h2"})
 +		case *utls.GenericExtension:
 +			trustAnchors = e.Id == 0xca34 && len(e.Data) == 186 && e.Data[0] == 0 && e.Data[1] == 184
 +		case *utls.KeyShareExtension:
@@ -225,6 +228,7 @@ index 0000000..8082060
 +	}
 +	require.True(t, mldsa, "chrome must offer the ML-DSA signature schemes of Chrome 155")
 +	require.True(t, trustAnchors, "chrome must send the trust_anchors extension of Chrome 155")
++	require.True(t, alps, "chrome must send ALPS (application_settings 17613) for h2, as Chrome 155 does")
 +	require.Equal(t, []utls.CurveID{utls.X25519MLKEM768, utls.X25519}, shares)
 +}
 +
@@ -283,11 +287,60 @@ index 0000000..8082060
 +	}
 +	require.Greater(t, len(seen), 1)
 +}
++
++// The tag (since v1.14.7) trims ALPS to the transport's ALPN: Chrome's ALPS must
++// survive an h2 transport and must not name h2 when the transport offers only http/1.1.
++func TestUTLSChromeALPSFollowsALPN(t *testing.T) {
++	t.Parallel()
++	server := httptest.NewUnstartedServer(http.NotFoundHandler())
++	server.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
++	server.StartTLS()
++	defer server.Close()
++	for _, test := range []struct {
++		nextProtos []string
++		alps       bool
++	}{
++		{[]string{"h2"}, true},
++		{[]string{"h2", "http/1.1"}, true},
++		{[]string{"http/1.1"}, false},
++	} {
++		config := &UTLSClientConfig{
++			ctx: context.Background(),
++			config: &utls.Config{
++				ServerName:         "example.com",
++				InsecureSkipVerify: true,
++				NextProtos:         test.nextProtos,
++			},
++			id: utls.HelloChrome_Auto,
++		}
++		conn, err := net.Dial("tcp", server.Listener.Addr().String())
++		require.NoError(t, err)
++		tlsConn, err := config.Client(conn)
++		require.NoError(t, err)
++		require.NoError(t, tlsConn.HandshakeContext(context.Background()))
++		require.Equal(t, test.nextProtos[0], tlsConn.ConnectionState().NegotiatedProtocol)
++		var alps, mlkem bool
++		for _, extension := range tlsConn.(*utlsALPNWrapper).Extensions {
++			switch e := extension.(type) {
++			case *utls.ALPNExtension:
++				require.Equal(t, test.nextProtos, e.AlpnProtocols)
++			case *utls.ApplicationSettingsExtensionNew:
++				alps = true
++				require.Equal(t, []string{"h2"}, e.SupportedProtocols)
++			case *utls.KeyShareExtension:
++				mlkem = len(e.KeyShares) == 3 && e.KeyShares[1].Group == utls.X25519MLKEM768
++			}
++		}
++		require.Equal(t, test.alps, alps, "ALPS for ALPN %v", test.nextProtos)
++		require.True(t, mlkem, "the rebuilt hello keeps the X25519MLKEM768 share")
++		conn.Close()
++	}
++}
 diff --git a/common/tls/utls_client.go b/common/tls/utls_client.go
-index 16d0352..c0c590b 100644
+index 73444b6..959e43c 100644
 --- a/common/tls/utls_client.go
 +++ b/common/tls/utls_client.go
-@@ -90,7 +90,11 @@ func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
+@@ -92,7 +92,11 @@ func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
  	if err != nil {
  		return nil, err
  	}
