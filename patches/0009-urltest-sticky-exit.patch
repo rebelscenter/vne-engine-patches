@@ -1,0 +1,214 @@
+diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
+index 704bc1f9a..ac4a1e5c0 100644
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -193,8 +193,8 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
+ 	}
+ 	s.logger.ErrorContext(ctx, err)
+ 	if !E.IsClosedOrCanceled(err) {
++		// VNE: no re-selection on one failed dial (as in 1.14.0); the next test decides.
+ 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkName(network)))
+-		s.PerformUpdateCheck()
+ 	}
+ 	return nil, err
+ }
+@@ -215,7 +215,6 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
+ 	s.logger.ErrorContext(ctx, err)
+ 	if !E.IsClosedOrCanceled(err) {
+ 		s.group.history.DeleteURLTestHistory(RealTag(outbound, N.NetworkUDP))
+-		s.PerformUpdateCheck()
+ 	}
+ 	return nil, err
+ }
+@@ -533,8 +532,10 @@ func (g *URLTestGroup) performUpdateCheck() bool {
+ 		updated  bool
+ 		selected bool
+ 	)
++	// VNE: as in 1.14.0 a group whose members all lost their history keeps its exit
++	// instead of falling to the first member (exists is false then).
+ 	selectedOutboundTCP := g.selectedOutboundTCP.Load()
+-	if outbound, _ := g.Select(N.NetworkTCP); outbound != nil && outbound != selectedOutboundTCP {
++	if outbound, exists := g.Select(N.NetworkTCP); outbound != nil && outbound != selectedOutboundTCP && (exists || selectedOutboundTCP == nil) {
+ 		if selectedOutboundTCP != nil {
+ 			updated = true
+ 		}
+@@ -542,7 +543,7 @@ func (g *URLTestGroup) performUpdateCheck() bool {
+ 		selected = true
+ 	}
+ 	selectedOutboundUDP := g.selectedOutboundUDP.Load()
+-	if outbound, _ := g.Select(N.NetworkUDP); outbound != nil && outbound != selectedOutboundUDP {
++	if outbound, exists := g.Select(N.NetworkUDP); outbound != nil && outbound != selectedOutboundUDP && (exists || selectedOutboundUDP == nil) {
+ 		if selectedOutboundUDP != nil {
+ 			updated = true
+ 		}
+diff --git a/protocol/group/vne_urltest_sticky_test.go b/protocol/group/vne_urltest_sticky_test.go
+new file mode 100644
+index 000000000..707784a73
+--- /dev/null
++++ b/protocol/group/vne_urltest_sticky_test.go
+@@ -0,0 +1,77 @@
++package group
++
++import (
++	"context"
++	"errors"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/urltest"
++	"github.com/sagernet/sing-box/log"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++
++	"github.com/stretchr/testify/require"
++)
++
++type vneDeadExit struct{ tag string }
++
++func (o *vneDeadExit) Type() string           { return "vless" }
++func (o *vneDeadExit) Tag() string            { return o.tag }
++func (o *vneDeadExit) Network() []string      { return []string{N.NetworkTCP, N.NetworkUDP} }
++func (o *vneDeadExit) Dependencies() []string { return nil }
++
++func (o *vneDeadExit) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
++	return nil, errors.New("connection refused")
++}
++
++func (o *vneDeadExit) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("connection refused")
++}
++
++// A urltest over home and far with VNE's tolerance; history names the exits that answered the last test.
++func vneURLTest(t *testing.T, answered ...string) (*URLTest, *vneDeadExit, *vneDeadExit) {
++	history := urltest.NewHistoryStorage()
++	ctx := service.ContextWithPtr(context.Background(), history)
++	home, far := &vneDeadExit{"home"}, &vneDeadExit{"far"}
++	for _, tag := range answered {
++		history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: time.Now(), Delay: 40})
++	}
++	group, err := NewURLTestGroup(ctx, nil, log.NewNOPFactory().Logger(), []adapter.Outbound{home, far}, "", time.Minute, 50000, time.Hour, false)
++	require.NoError(t, err)
++	group.performUpdateCheck()
++	return &URLTest{logger: log.NewNOPFactory().Logger(), group: group}, home, far
++}
++
++// VNE: «Авто» stays on its exit after one failed dial (the DNS detour path); the next test decides.
++func TestVNEURLTestKeepsItsExitAfterAFailedDial(t *testing.T) {
++	auto, home, far := vneURLTest(t, "home", "far")
++	require.Equal(t, adapter.Outbound(home), auto.group.selectedOutboundTCP.Load())
++
++	_, err := auto.DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddrHostPort("example.com", 443))
++	require.Error(t, err)
++	_, err = auto.ListenPacket(context.Background(), M.ParseSocksaddrHostPort("example.com", 443))
++	require.Error(t, err)
++
++	require.Nil(t, auto.group.history.LoadURLTestHistory("home"), "the failed exit still loses its history")
++	require.Equal(t, adapter.Outbound(home), auto.group.selectedOutboundTCP.Load())
++	require.Equal(t, adapter.Outbound(home), auto.group.selectedOutboundUDP.Load())
++
++	auto.group.performUpdateCheck()
++	require.Equal(t, adapter.Outbound(far), auto.group.selectedOutboundTCP.Load(), "a test the exit failed still moves the group")
++}
++
++// VNE: a test every exit failed (the network was down) must not move «Авто» to the first member.
++func TestVNEURLTestKeepsItsExitWhenEveryExitLostItsHistory(t *testing.T) {
++	auto, _, far := vneURLTest(t, "far")
++	require.Equal(t, adapter.Outbound(far), auto.group.selectedOutboundTCP.Load())
++
++	auto.group.history.DeleteURLTestHistory("far")
++	auto.group.performUpdateCheck()
++
++	require.Equal(t, adapter.Outbound(far), auto.group.selectedOutboundTCP.Load())
++	require.Equal(t, adapter.Outbound(far), auto.group.selectedOutboundUDP.Load())
++}
+diff --git a/route/conn.go b/route/conn.go
+index da5eba72e..a1d20362c 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -7,7 +7,6 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"os"
+-	"slices"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -298,10 +297,9 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
+ 	if len(urlTestGroups) == 0 {
+ 		return
+ 	}
++	// VNE: as in 1.14.0 the group re-selects on its next test, not on one failed dial;
++	// with our tolerance it would leave the home exit for good.
+ 	m.urlTestHistory.DeleteURLTestHistory(chain[len(chain)-1].Tag())
+-	for _, group := range slices.Backward(urlTestGroups) {
+-		group.PerformUpdateCheck()
+-	}
+ }
+ 
+ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+diff --git a/route/vne_urltest_sticky_test.go b/route/vne_urltest_sticky_test.go
+new file mode 100644
+index 000000000..42cb2fcc7
+--- /dev/null
++++ b/route/vne_urltest_sticky_test.go
+@@ -0,0 +1,57 @@
++package route
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/urltest"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/stretchr/testify/require"
++)
++
++type vneExit struct{ tag string }
++
++func (o *vneExit) Type() string           { return "vless" }
++func (o *vneExit) Tag() string            { return o.tag }
++func (o *vneExit) Network() []string      { return []string{N.NetworkTCP} }
++func (o *vneExit) Dependencies() []string { return nil }
++
++func (o *vneExit) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
++	return nil, errors.New("unused")
++}
++
++func (o *vneExit) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("unused")
++}
++
++type vneAuto struct {
++	vneExit
++	updateChecks int
++}
++
++func (g *vneAuto) All() []string                                      { return nil }
++func (g *vneAuto) Selected(string) adapter.Outbound                   { return nil }
++func (g *vneAuto) AttachConnection(io.Closer) func()                  { return func() {} }
++func (g *vneAuto) URLTest(context.Context) (map[string]uint16, error) { return nil, nil }
++func (g *vneAuto) PerformUpdateCheck()                                { g.updateChecks++ }
++
++// VNE: a routed connection that fails to open drops its exit's history and leaves the
++// choice to the group's next test; an immediate re-selection moved «Авто» for good.
++func TestVNEURLTestRoutedDialFailureDoesNotReselect(t *testing.T) {
++	history := urltest.NewHistoryStorage()
++	history.StoreURLTestHistory("home", &adapter.URLTestHistory{Time: time.Now(), Delay: 40})
++	manager := &ConnectionManager{urlTestHistory: history}
++	auto := &vneAuto{vneExit: vneExit{"auto"}}
++
++	manager.deleteURLTestHistory([]adapter.Outbound{auto, &vneExit{"home"}}, errors.New("connection refused"))
++
++	require.Nil(t, history.LoadURLTestHistory("home"))
++	require.Zero(t, auto.updateChecks)
++}

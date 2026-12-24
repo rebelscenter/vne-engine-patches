@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="$(tr -d ' \t\r\n' < "$ROOT/upstream.version")"
 OUT="${OUT:-$ROOT/out/apple}"
 SRC="$ROOT/out/sing-box"
+export GOTOOLCHAIN="go$(cat "$ROOT/go.version")" GOWORK=off
 export PATH="$PATH:$(go env GOPATH)/bin"
 mkdir -p "$OUT"
 # Tag from upstream.version plus patches/*.patch; fails if a patch does not apply.

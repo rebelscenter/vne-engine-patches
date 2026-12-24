@@ -1,0 +1,6 @@
+# Preserve the exact diff bytes consumed by git apply, including context whitespace.
+patches/*.patch -text -whitespace
+patches/SHA256SUMS text eol=lf
+*.sh text eol=lf
+*.version text eol=lf
+upstream.commit text eol=lf
